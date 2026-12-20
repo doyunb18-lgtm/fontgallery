@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>폰트 갤러리 (ISO 장면별 편집)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 20px; background: #14161a; color: #f1f3f5; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+    select, input, button { padding: 7px 10px; border-radius: 6px; border: 1px solid #3a3f4b; background: #1f232b; color: #f1f3f5; }
+    button { cursor: pointer; }
+    button.active { background: #364fc7; border-color: #5c7cfa; }
+    .layout { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start; }
+    .panel { width: 310px; max-height: 384px; overflow-y: auto; border: 1px solid #3a3f4b; border-radius: 6px; background: #1b1e25; padding: 10px; }
+    .entry { display: block; width: 100%; text-align: left; margin-bottom: 5px; font-size: 12px; word-break: break-all; }
+    .entry.selected { border-color: #74c0fc; background: #232a38; }
+    .badge { color: #69db7c; font-weight: bold; }
+    canvas { border: 1px solid #495057; background: #0d0f12; image-rendering: pixelated; cursor: crosshair; }
+    .error { color: #ff8787; }
+  </style>
+</head>
+<body>
+  <h1>폰트 갤러리 (ISO 장면별 편집)</h1>
+  <div class="row">
+    <select id="platform">
+      <option value="PSP">PSP (PPSSPP)</option>
+      <option value="VITA">PS Vita (Vita3K)</option>
+    </select>
+    <input id="isoInput" type="file" accept=".iso" />
+    <select id="gridSize">
+      <option value="16">16×16</option>
+      <option value="32" selected>32×32</option>
+      <option value="64">64×64</option>
+    </select>
+    <button id="undoBtn" type="button">되돌리기</button>
+    <button id="clearBtn" type="button">현재 장면 지우기</button>
+    <button id="exportBtn" type="button">현재 떼어내기 (PNG)</button>
+    <button id="exportAllBtn" type="button">수정 장면 모두 떼어내기</button>
+  </div>
+  <div class="row" id="filters">
+    <button type="button" data-cat="ALL" class="active">전체</button>
+    <button type="button" data-cat="FONT">폰트·대사</button>
+    <button type="button" data-cat="UI">메뉴·UI</button>
+    <button type="button" data-cat="BATTLE">전투·기타</button>
+  </div>
+  <div class="layout">
+    <div class="panel" id="fileList">아직 .iso 파일이 올라오지 않았습니다.</div>
+    <canvas id="canvas" width="384" height="384"></canvas>
+  </div>
+  <p id="status">확장자가 .iso인 파일을 선택하세요.</p>
+  <script>
+    const SECTOR = 2048;
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const platformEl = document.getElementById('platform');
+    const isoInput = document.getElementById('isoInput');
+    const gridSizeEl = document.getElementById('gridSize');
+    const fileListEl = document.getElementById('fileList');
+    const statusEl = document.getElementById('status');
+
+    let currentIso = null;
+    let allEntries = [];
+    let activeCat = 'ALL';
+    let currentKey = 'default';
+    const sceneLines = { default: [] };
+    const sceneImages = {};
+    let drawing = false;
+    let startPt = null;
+
+    const getLines = (key = currentKey) => (sceneLines[key] ||= []);
+    const setStatus = (msg, err = false) => { statusEl.textContent = msg; statusEl.className = err ? 'error' : ''; };
+    const snap = (v) => {
+      const step = canvas.width / Number(gridSizeEl.value);
+      return Math.round(v / step) * step;
+    };
+    const getPos = (e) => {
+      const r = canvas.getBoundingClientRect();
+      return { x: snap((e.clientX - r.left) * (canvas.width / r.width)), y: snap((e.clientY - r.top) * (canvas.height / r.height)) };
+    };
+
+    function classifyScene(path) {
+      if (/(font|fnt|text|talk|msg|script|dialog|sub)/i.test(path)) return 'FONT';
+      if (/(title|menu|ui|hud|icon|btn|window|sys)/i.test(path)) return 'UI';
+      return 'BATTLE';
+    }
+
+    function render(showGrid = true, key = currentKey) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.imageSmoothingEnabled = false;
+      const img = sceneImages[key];
+      if (img) ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = Math.max(2, canvas.width / Number(gridSizeEl.value));
+      ctx.lineCap = 'square';
+      for (const [a, b] of getLines(key)) {
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      }
+      if (showGrid) {
+        const step = canvas.width / Number(gridSizeEl.value);
+        ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+        ctx.lineWidth = 1;
+        for (let i = 0; i <= canvas.width; i += step) {
+          ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, canvas.height); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(canvas.width, i); ctx.stroke();
+        }
+      }
+    }
+
+    const readRange = async (file, off, len) => new Uint8Array(await file.slice(off, off + len).arrayBuffer());
+
+    async function parseIso9660(file) {
+      const pvd = await readRange(file, 16 * SECTOR, SECTOR);
+      const id = String.fromCharCode(pvd[1], pvd[2], pvd[3], pvd[4], pvd[5]);
+      if (pvd[0] !== 1 || id !== 'CD001') throw new Error('표준 ISO9660(CD001) 헤더를 찾지 못했습니다.');
+      const dv0 = new DataView(pvd.buffer);
+      const results = [], visited = new Set(), dec = new TextDecoder('ascii');
+      async function walk(lba, size, prefix) {
+        if (visited.has(lba) || results.length >= 250) return;
+        visited.add(lba);
+        const data = await readRange(file, lba * SECTOR, Math.min(size, 256 * 1024));
+        const dv = new DataView(data.buffer);
+        for (let pos = 0; pos < data.length && results.length < 250;) {
+          const recLen = data[pos];
+          if (recLen === 0) { pos = (Math.floor(pos / SECTOR) + 1) * SECTOR; continue; }
+          if (pos + recLen > data.length) break;
+          const entryLba = dv.getUint32(pos + 2, true), entrySize = dv.getUint32(pos + 10, true);
+          const isDir = (data[pos + 25] & 2) !== 0, nameLen = data[pos + 32];
+          const raw = data.slice(pos + 33, pos + 33 + nameLen);
+          if (!(nameLen === 1 && (raw[0] === 0 || raw[0] === 1))) {
+            const name = dec.decode(raw).split(';')[0];
+            const path = prefix ? `${prefix}/${name}` : name;
+            if (isDir) await walk(entryLba, entrySize, path);
+            else results.push({ path, lba: entryLba, size: entrySize, cat: classifyScene(path) });
+          }
+          pos += recLen;
+        }
+      }
+      await walk(dv0.getUint32(158, true), dv0.getUint32(166, true), '');
+      return results;
+    }
+
+    function renderList() {
+      if (!allEntries.length) {
+        fileListEl.textContent = currentIso ? '표시할 파일 항목이 없습니다.' : '아직 .iso 파일이 올라오지 않았습니다.';
+        return;
+      }
+      const list = activeCat === 'ALL' ? allEntries : allEntries.filter((x) => x.cat === activeCat);
+      fileListEl.innerHTML = list.length ? '' : '이 장면 분류에 해당하는 파일이 없습니다.';
+      for (const item of list) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'entry' + (currentKey === item.path ? ' selected' : '');
+        const edited = getLines(item.path).length;
+        btn.textContent = `[${item.cat}] ${item.path} (${Math.ceil(item.size / 1024)}KB)${edited ? ` · 수정 ${edited}선` : ''}`;
+        if (edited) btn.classList.add('badge');
+        btn.onclick = async () => {
+          currentKey = item.path;
+          if (/\.(png|jpe?g|webp)$/i.test(item.path) && !sceneImages[item.path]) {
+            const bytes = await readRange(currentIso, item.lba * SECTOR, item.size);
+            const img = new Image();
+            img.onload = () => { sceneImages[item.path] = img; render(true); renderList(); };
+            img.src = URL.createObjectURL(new Blob([bytes]));
+          } else {
+            render(true);
+            renderList();
+          }
+          setStatus(`장면 선택됨: ${item.path} (저장된 선 ${getLines(item.path).length}개)`);
+        };
+        fileListEl.appendChild(btn);
+      }
+    }
+
+    function exportScene(key) {
+      const cells = Number(gridSizeEl.value);
+      const out = document.createElement('canvas');
+      out.width = out.height = cells;
+      const octx = out.getContext('2d');
+      octx.imageSmoothingEnabled = false;
+      render(false, key);
+      octx.drawImage(canvas, 0, 0, cells, cells);
+      const safeName = key.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const a = document.createElement('a');
+      a.download = `${platformEl.value.toLowerCase()}_${safeName}_${cells}x${cells}.png`;
+      a.href = out.toDataURL('image/png');
+      a.click();
+    }
+
+    document.querySelectorAll('#filters button').forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll('#filters button').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        activeCat = btn.dataset.cat;
+        renderList();
+      };
+    });
+
+    isoInput.onchange = async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      if (!file.name.toLowerCase().endsWith('.iso')) {
+        e.target.value = '';
+        currentIso = null;
+        allEntries = [];
+        renderList();
+        return setStatus('확장자가 .iso인 파일만 이식할 수 있습니다.', true);
+      }
+      currentIso = file;
+      fileListEl.textContent = 'ISO 목록을 읽는 중...';
+      try {
+        allEntries = await parseIso9660(file);
+        renderList();
+        setStatus(`${file.name} 인식 완료 (${allEntries.length}개 항목) · 장면 필터를 눌러 골라 보세요.`);
+      } catch (err) {
+        allEntries = [];
+        fileListEl.textContent = '목록 읽기 실패';
+        setStatus(err.message, true);
+      }
+    };
+
+    gridSizeEl.onchange = () => render(true);
+    canvas.onpointerdown = (e) => { drawing = true; startPt = getPos(e); };
+    canvas.onpointerup = (e) => {
+      if (!drawing) return;
+      drawing = false;
+      getLines().push([startPt, getPos(e)]);
+      render(true);
+      renderList();
+    };
